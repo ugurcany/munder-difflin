@@ -161,6 +161,7 @@ import {
   installInfoForProvider,
   isClaudeProvider,
   providerPreset,
+  taskRidesInitialPrompt,
   type AgentProvider
 } from '../shared/agentProvider';
 import { createEngineModels } from '../core/engineModels';
@@ -7301,6 +7302,64 @@ async function processSpawnRequest(filePath: string, from: string): Promise<void
     installNow: true // a god dispatched worker has nobody at the card (I2)
   };
 
+  // The dispatch: the autonomous-request preamble (so the worker gets the exact
+  // Slack reply command + autonomy policy), the floor's memory, the objective
+  // and the reply rules. `ownWorktree`: a clone in its source's repo runs in a
+  // worktree of its own (the spawn refuses otherwise, ownWorktreeOnly).
+  const buildDispatch = (ownWorktree: boolean): string => {
+    const prefix = slack
+      ? buildAutonomousRequestProtocol(slack.channel, slack.thread_ts, slackReplyScriptPath(), 'temp', slackAboutOf(raw.slackAbout))
+      : '[TEMP JOB] You are a temp: one job, and no human is watching in the app. Work autonomously; no interactive questions. The job: ';
+    // 0.4.11, founder: "temporary agents should be able to fetch context from any
+    // agent's memories". The harness writes the memory index now, so the brief
+    // points at a file that exists, and the block sits between the policy and the
+    // objective. A failure to write the index must not cost the spawn.
+    let context = '';
+    try {
+      const root = hive.root();
+      if (root) {
+        const indexPath = writeMemoryIndex(root, hive.memoryIndexRows());
+        const kg = knowledge.active() && knowledge.env().KG_CLI
+          ? `"${hive.nodeCommand()}" "${knowledge.env().KG_CLI}" search "<the request in a few words>"`
+          : undefined;
+        context = memoryContextBlock(root, indexPath, memory.active(), kg) + '\n\n';
+      }
+    } catch (e) {
+      console.error('[worker] memory index skipped:', e instanceof Error ? e.message : e);
+    }
+    // 0.5.6: a clone is told whose copy it is before the floor's memory. Built
+    // outside the try above, so a memory index that failed does not cost it.
+    if (clone) {
+      const sourceDir = join(hive.root() ?? '', 'agents', clone.id);
+      context = cloneBrief({
+        id: clone.id, name: clone.name, role: clone.role,
+        agentDir: sourceDir, memoryPath: join(sourceDir, 'memory.md'),
+        cwd: cloneCwd && ownWorktree ? cloneCwd : undefined,
+        ...(cloneFolder ? { readOnly: cloneCwd, ownFolder: cloneFolder } : {}),
+        palace: memory.active()
+      }) + '\n\n' + context;
+    }
+    // 0.5.6: a temp an agent started reports to that agent, and says so first.
+    if (from !== ORCHESTRATOR_ASKER) {
+      context = `[REPORT] ${from} started you. Send your "act":"done" message to "${from}", not to god. ${from} merges your branch.\n\n` + context;
+    }
+    // The catalog path is spelled absolute and joined natively: `$AGENT_DIR` is
+    // POSIX only and was dead on a Windows floor.
+    const skillFile = join(hive.root() ?? '', 'agents', workerId, '.claude', 'skills', 'capabilities', 'SKILL.md');
+    // The done goes to whoever asked (0.5.6), and that one merges the branch.
+    const suffix = `\n\n[CAPABILITIES] Read ${skillFile} once (or run /capabilities) before you start: it lists your date skills (/today, /last30Days, /lastQuarter and more) and the integrations you reach through the loopback broker (MD_BROKER_URL is set for you), with how to call each. Resolve any time window with the date skills, never by hand.\n\n[DONE] When finished, send ${from} ONE outbox message with "act":"done" and a short result summary; that releases you (terminal closed, your branch handed to ${from}). Do not push to any remote; ${from} is the only integrator.`;
+    return `${prefix}${context}${objective}${suffix}`;
+  };
+
+  // Antigravity reads its job in its first prompt (agentProvider
+  // taskInInitialPrompt). Built before the start for that; a failure here
+  // leaves the typed dispatch, as before, and never costs the spawn.
+  let initialTask: string | undefined;
+  if (taskRidesInitialPrompt(inferAgentProvider(bin, provider))) {
+    try { initialTask = buildDispatch(!!cloneCwd && !cloneFolder); spawnOpts.initialTask = initialTask; }
+    catch (e) { console.error('[worker] initial task skipped:', e); }
+  }
+
   let res: { ok: boolean; error?: string; worktreePath?: string };
   try {
     res = await spawnAgentCore(spawnOpts, liveWebContents());
@@ -7347,54 +7406,19 @@ async function processSpawnRequest(filePath: string, from: string): Promise<void
   liveWorkers.set(workerId, { workerId, reqId, name: meta.name, slack, baseBranch, spawnedAt: Date.now(), tokenCap, request: raw, job: objective, provider: spawnOpts.provider ?? provider, model: modelFromArgs(spawnOpts.args ?? []), effort: effortFromArgs(spawnOpts.args ?? []), from, cloneOf: clone?.id });
   if (from === ORCHESTRATOR_ASKER && (raw.origin === 'inbound' || raw.origin === 'slack')) inboundTemps.add(workerId);
 
-  // Dispatch the objective via the standard inbox path (zero new transport),
-  // reusing the autonomous-request preamble so the worker gets the exact Slack
-  // reply command + autonomy policy. The sender is whoever asked: `god` for the
+  // Dispatch the objective via the standard inbox path (zero new transport).
+  // The sender is whoever asked: `god` for the
   // orchestrator's queue, so the worker treats it as a god dispatch per its
-  // protocol, else the agent that started it.
+  // protocol, else the agent that started it. A provider whose job rides in
+  // the initial prompt (Antigravity: a dispatch typed after boot was held and
+  // never typed) has it filed as read at once, so no wake types it again.
+  // Filed only when the start really carried it (spawnAgentCore writes the final
+  // argv back): a provisioning step that failed leaves the typed dispatch.
   try {
-    const prefix = slack
-      ? buildAutonomousRequestProtocol(slack.channel, slack.thread_ts, slackReplyScriptPath(), 'temp', slackAboutOf(raw.slackAbout))
-      : '[TEMP JOB] You are a temp: one job, and no human is watching in the app. Work autonomously; no interactive questions. The job: ';
-    // 0.4.11, founder: "temporary agents should be able to fetch context from any
-    // agent's memories". The harness writes the memory index now, so the brief
-    // points at a file that exists, and the block sits between the policy and the
-    // objective. A failure to write the index must not cost the spawn.
-    let context = '';
-    try {
-      const root = hive.root();
-      if (root) {
-        const indexPath = writeMemoryIndex(root, hive.memoryIndexRows());
-        const kg = knowledge.active() && knowledge.env().KG_CLI
-          ? `"${hive.nodeCommand()}" "${knowledge.env().KG_CLI}" search "<the request in a few words>"`
-          : undefined;
-        context = memoryContextBlock(root, indexPath, memory.active(), kg) + '\n\n';
-      }
-    } catch (e) {
-      console.error('[worker] memory index skipped:', e instanceof Error ? e.message : e);
-    }
-    // 0.5.6: a clone is told whose copy it is before the floor's memory. Built
-    // outside the try above, so a memory index that failed does not cost it.
-    if (clone) {
-      const sourceDir = join(hive.root() ?? '', 'agents', clone.id);
-      context = cloneBrief({
-        id: clone.id, name: clone.name, role: clone.role,
-        agentDir: sourceDir, memoryPath: join(sourceDir, 'memory.md'),
-        cwd: cloneCwd && res.worktreePath ? cloneCwd : undefined,
-        ...(cloneFolder ? { readOnly: cloneCwd, ownFolder: cloneFolder } : {}),
-        palace: memory.active()
-      }) + '\n\n' + context;
-    }
-    // 0.5.6: a temp an agent started reports to that agent, and says so first.
-    if (from !== ORCHESTRATOR_ASKER) {
-      context = `[REPORT] ${from} started you. Send your "act":"done" message to "${from}", not to god. ${from} merges your branch.\n\n` + context;
-    }
-    // The catalog path is spelled absolute and joined natively: `$AGENT_DIR` is
-    // POSIX only and was dead on a Windows floor.
-    const skillFile = join(hive.root() ?? '', 'agents', workerId, '.claude', 'skills', 'capabilities', 'SKILL.md');
-    // The done goes to whoever asked (0.5.6), and that one merges the branch.
-    const suffix = `\n\n[CAPABILITIES] Read ${skillFile} once (or run /capabilities) before you start: it lists your date skills (/today, /last30Days, /lastQuarter and more) and the integrations you reach through the loopback broker (MD_BROKER_URL is set for you), with how to call each. Resolve any time window with the date skills, never by hand.\n\n[DONE] When finished, send ${from} ONE outbox message with "act":"done" and a short result summary; that releases you (terminal closed, your branch handed to ${from}). Do not push to any remote; ${from} is the only integrator.`;
-    hive.send({ to: workerId, conversation: `worker-${reqId}`, act: 'request', subject: meta.name, body: `${prefix}${context}${objective}${suffix}` }, from);
+    const carried = initialTask !== undefined && (spawnOpts.args ?? []).some((a) => a.includes(initialTask));
+    const body = carried && initialTask !== undefined ? initialTask : buildDispatch(!!res.worktreePath);
+    const msg = hive.send({ to: workerId, conversation: `worker-${reqId}`, act: 'request', subject: meta.name, body }, from);
+    if (carried) hive.settleInbox(workerId, Number.POSITIVE_INFINITY, new Set([msg.id]));
   } catch (e) {
     console.error('[worker] dispatch send failed:', e);
   }
